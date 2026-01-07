@@ -123,6 +123,7 @@ class BackendType(Enum):
     FASTER_WHISPER = "faster_whisper"
     TENSORRT = "tensorrt"
     OPENVINO = "openvino"
+    VLLM = "vllm"
 
     @staticmethod
     def valid_types() -> List[str]:
@@ -140,6 +141,9 @@ class BackendType(Enum):
     
     def is_openvino(self) -> bool:
         return self == BackendType.OPENVINO
+    
+    def is_vllm(self) -> bool:
+        return self == BackendType.VLLM
 
 
 class TranscriptionServer:
@@ -154,6 +158,7 @@ class TranscriptionServer:
     def initialize_client(
         self, websocket, options, faster_whisper_custom_model_path,
         whisper_tensorrt_path, trt_multilingual, trt_py_session=False,
+        vllm_base_url=None, vllm_model=None, vllm_api_key=None, vllm_timeout=30.0,
     ):
         client: Optional[ServeClientBase] = None
 
@@ -242,6 +247,36 @@ class TranscriptionServer:
                                 "Reverting to available backend: 'faster_whisper'"
                 }))
 
+        if self.backend.is_vllm():
+            try:
+                from whisper_live.backend.vllm_backend import ServeClientVLLM
+                client = ServeClientVLLM(
+                    websocket,
+                    task=options["task"],
+                    language=options["language"],
+                    client_uid=options["uid"],
+                    vllm_base_url=vllm_base_url or "http://localhost:8000/v1",
+                    vllm_model=vllm_model or "openai/whisper-large-v3",
+                    vllm_api_key=vllm_api_key,
+                    vllm_timeout=vllm_timeout,
+                    send_last_n_segments=options.get("send_last_n_segments", 10),
+                    no_speech_thresh=options.get("no_speech_thresh", 0.45),
+                    clip_audio=options.get("clip_audio", False),
+                    same_output_threshold=options.get("same_output_threshold", 10),
+                    translation_queue=translation_queue,
+                )
+                logging.info("Running vLLM backend.")
+            except Exception as e:
+                logging.error(f"vLLM backend failed: {e}")
+                self.backend = BackendType.FASTER_WHISPER
+                self.client_uid = options["uid"]
+                websocket.send(json.dumps({
+                    "uid": self.client_uid,
+                    "status": "WARNING",
+                    "message": f"vLLM backend failed: {e}. "
+                               "Reverting to available backend: 'faster_whisper'"
+                }))
+
         try:
             if self.backend.is_faster_whisper():
                 from whisper_live.backend.faster_whisper_backend import ServeClientFasterWhisper
@@ -297,7 +332,8 @@ class TranscriptionServer:
         return np.frombuffer(frame_data, dtype=np.float32)
 
     def handle_new_connection(self, websocket, faster_whisper_custom_model_path,
-                              whisper_tensorrt_path, trt_multilingual, trt_py_session=False):
+                              whisper_tensorrt_path, trt_multilingual, trt_py_session=False,
+                              vllm_base_url=None, vllm_model=None, vllm_api_key=None, vllm_timeout=30.0):
         try:
             logging.info("New client connected")
             options = websocket.recv()
@@ -310,8 +346,12 @@ class TranscriptionServer:
 
             if self.backend.is_tensorrt():
                 self.vad_detector = VoiceActivityDetector(frame_rate=self.RATE)
-            self.initialize_client(websocket, options, faster_whisper_custom_model_path,
-                                   whisper_tensorrt_path, trt_multilingual, trt_py_session=trt_py_session)
+            self.initialize_client(
+                websocket, options, faster_whisper_custom_model_path,
+                whisper_tensorrt_path, trt_multilingual, trt_py_session=trt_py_session,
+                vllm_base_url=vllm_base_url, vllm_model=vllm_model,
+                vllm_api_key=vllm_api_key, vllm_timeout=vllm_timeout,
+            )
             return True
         except json.JSONDecodeError:
             logging.error("Failed to decode JSON from client")
@@ -348,7 +388,11 @@ class TranscriptionServer:
                    faster_whisper_custom_model_path=None,
                    whisper_tensorrt_path=None,
                    trt_multilingual=False,
-                   trt_py_session=False):
+                   trt_py_session=False,
+                   vllm_base_url=None,
+                   vllm_model=None,
+                   vllm_api_key=None,
+                   vllm_timeout=30.0):
         """
         Receive audio chunks from a client in an infinite loop.
 
@@ -369,13 +413,21 @@ class TranscriptionServer:
             faster_whisper_custom_model_path (str): path to custom faster whisper model.
             whisper_tensorrt_path (str): Required for tensorrt backend.
             trt_multilingual(bool): Only used for tensorrt, True if multilingual model.
+            vllm_base_url (str): Base URL for vLLM OpenAI-compatible API.
+            vllm_model (str): Model name for vLLM transcription.
+            vllm_api_key (str): Optional API key for vLLM server.
+            vllm_timeout (float): Timeout for vLLM API calls.
 
         Raises:
             Exception: If there is an error during the audio frame processing.
         """
         self.backend = backend
-        if not self.handle_new_connection(websocket, faster_whisper_custom_model_path,
-                                          whisper_tensorrt_path, trt_multilingual, trt_py_session=trt_py_session):
+        if not self.handle_new_connection(
+            websocket, faster_whisper_custom_model_path,
+            whisper_tensorrt_path, trt_multilingual, trt_py_session=trt_py_session,
+            vllm_base_url=vllm_base_url, vllm_model=vllm_model,
+            vllm_api_key=vllm_api_key, vllm_timeout=vllm_timeout,
+        ):
             return
 
         try:
@@ -403,13 +455,30 @@ class TranscriptionServer:
             single_model=False,
             max_clients=4,
             max_connection_time=600,
-            cache_path="~/.cache/whisper-live/"):
+            cache_path="~/.cache/whisper-live/",
+            vllm_base_url=None,
+            vllm_model=None,
+            vllm_api_key=None,
+            vllm_timeout=30.0):
         """
         Run the transcription server.
 
         Args:
             host (str): The host address to bind the server.
             port (int): The port number to bind the server.
+            backend (str): Backend type - "faster_whisper", "tensorrt", "openvino", or "vllm".
+            faster_whisper_custom_model_path (str): Path to custom faster_whisper model.
+            whisper_tensorrt_path (str): Path to TensorRT model.
+            trt_multilingual (bool): Whether TensorRT model is multilingual.
+            trt_py_session (bool): Use Python session for TensorRT.
+            single_model (bool): Share single model across clients.
+            max_clients (int): Maximum concurrent clients.
+            max_connection_time (int): Maximum connection duration in seconds.
+            cache_path (str): Path for model caching.
+            vllm_base_url (str): Base URL for vLLM OpenAI-compatible API (e.g., "http://localhost:8000/v1").
+            vllm_model (str): Model name for vLLM (e.g., "openai/whisper-large-v3").
+            vllm_api_key (str): Optional API key for vLLM server authentication.
+            vllm_timeout (float): Timeout in seconds for vLLM API calls. Defaults to 30.0.
         """
         self.cache_path = cache_path
         self.client_manager = ClientManager(max_clients, max_connection_time)
@@ -434,6 +503,10 @@ class TranscriptionServer:
                 whisper_tensorrt_path=whisper_tensorrt_path,
                 trt_multilingual=trt_multilingual,
                 trt_py_session=trt_py_session,
+                vllm_base_url=vllm_base_url,
+                vllm_model=vllm_model,
+                vllm_api_key=vllm_api_key,
+                vllm_timeout=vllm_timeout,
             ),
             host,
             port

@@ -21,3 +21,6 @@ openvino-genai
 openvino-tokenizers
 optimum 
 optimum-intel
+
+# vllm backend (OpenAI-compatible API client)
+openai>=1.0.0
